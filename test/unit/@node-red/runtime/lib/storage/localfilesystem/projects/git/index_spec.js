@@ -16,6 +16,10 @@
 
 var should = require("should");
 var sinon = require("sinon");
+var fs = require("fs");
+var os = require("os");
+var path = require("path");
+var child_process = require("child_process");
 
 var NR_TEST_UTILS = require("nr-test-utils");
 var gitTools = NR_TEST_UTILS.require("@node-red/runtime/lib/storage/localfilesystem/projects/git");
@@ -108,6 +112,60 @@ describe("storage/localfilesystem/projects/git/index", function() {
             (function() {
                 gitTools.isUnmerged("/tmp/project", "--upload-pack=evil");
             }).should.throw(/file path must not start with/);
+        });
+    });
+
+    describe("getStatus with non-ASCII file names", function() {
+        var repo;
+
+        beforeEach(function() {
+            repo = fs.mkdtempSync(path.join(os.tmpdir(), "nr-git-unicode-"));
+            function git(args) {
+                return child_process.execFileSync("git", args, {
+                    cwd: repo,
+                    encoding: "utf8",
+                    env: Object.assign({}, process.env, {
+                        HOME: repo,
+                        GIT_CONFIG_NOSYSTEM: "1",
+                        GIT_TERMINAL_PROMPT: "0"
+                    })
+                });
+            }
+            fs.writeFileSync(path.join(repo, "中文变更.md"), "# 中文\n\n初始内容\n", "utf8");
+            fs.writeFileSync(path.join(repo, "café-résumé.txt"), "Café initial\n", "utf8");
+            git(["init", "-q", "-b", "main"]);
+            git(["config", "user.name", "Test User"]);
+            git(["config", "user.email", "test@example.com"]);
+            git(["add", "."]);
+            git(["commit", "-qm", "initial unicode files"]);
+
+            fs.writeFileSync(path.join(repo, "中文变更.md"), "# 中文\n\n修改后的中文内容\n", "utf8");
+            fs.writeFileSync(path.join(repo, "café-résumé.txt"), "Café modifié — résumé\n", "utf8");
+            fs.writeFileSync(path.join(repo, "保持未提交.txt"), "guard\n", "utf8");
+        });
+
+        afterEach(function() {
+            fs.rmSync(repo, { recursive: true, force: true });
+        });
+
+        it("returns the actual Chinese and accented paths instead of Git escape strings", async function() {
+            var status = await gitTools.getStatus(repo);
+
+            status.files.should.have.property("中文变更.md");
+            status.files.should.have.property("café-résumé.txt");
+            status.files.should.have.property("保持未提交.txt");
+            status.files["中文变更.md"].status.should.equal(" M");
+            status.files["café-résumé.txt"].status.should.equal(" M");
+            status.files["保持未提交.txt"].status.should.equal("??");
+
+            Object.keys(status.files).forEach(function(fileName) {
+                fileName.should.not.match(/^\\[0-7]{3}/);
+                fileName.should.not.match(/\\[0-7]{3}/);
+            });
+
+            var diff = await gitTools.getFileDiff(repo, "中文变更.md", "tree");
+            diff.should.match(/diff --git a\/中文变更\.md b\/中文变更\.md/);
+            diff.should.containEql("修改后的中文内容");
         });
     });
 });

@@ -243,7 +243,7 @@ describe("storage/localfilesystem/projects/Project", function() {
                 await shouldRejectWith(project.update(null,{ files: { credentials: "dir-link/flows_cred.json" } }), "Invalid credentials file: dir-link/flows_cred.json");
             });
 
-            it("does not write a README.md through a symlinked project root", async function() {
+            it("rejects writing a README.md through a symlinked project root", async function() {
                 fs.writeFileSync(path.join(outsideDir,"package.json"),JSON.stringify({ name: "test-project" }));
                 fs.writeFileSync(path.join(outsideDir,"README.md"),"original");
                 Projects.init(Object.assign({}, mockSettings, {
@@ -252,7 +252,7 @@ describe("storage/localfilesystem/projects/Project", function() {
                     get: function() { return { projects: { "test-project": { rootPath: "dir-link/" } } } }
                 }), mockRuntime);
                 project = await Projects.load(projectDir);
-                await project.update(null,{ description: "changed" });
+                await project.update(null,{ description: "changed" }).should.be.rejectedWith({code:"invalid_file_name"});
                 fs.readFileSync(path.join(outsideDir,"README.md"),"utf8").should.equal("original");
             });
 
@@ -265,6 +265,55 @@ describe("storage/localfilesystem/projects/Project", function() {
                 project = await Projects.load(projectDir);
                 await project.update(null,{ description: "changed" });
                 readFile("README.md").should.equal("changed");
+            });
+
+            it("propagates a README write failure and can retry after repair", async function() {
+                writeFile("README.md","original-readme");
+                Projects.init(Object.assign({}, mockSettings, {
+                    editorTheme: { projects: { workflow: { mode: "manual" } } },
+                    getUserSettings: function() { return {} }
+                }), mockRuntime);
+                project = await Projects.load(projectDir);
+
+                fs.chmodSync(projectDir, 0o555);
+                try {
+                    await project.update(null,{ description: "failed-write" })
+                        .should.be.rejectedWith(/EACCES|EPERM|permission denied/i);
+                } finally {
+                    fs.chmodSync(projectDir, 0o755);
+                }
+                readFile("README.md").should.equal("original-readme");
+
+                await project.update(null,{ description: "retried-description" });
+                readFile("README.md").should.equal("retried-description");
+                var reloaded = await Projects.load(projectDir);
+                reloaded.description.should.equal("retried-description");
+            });
+
+            it("keeps unrelated package.json changes when updating dependencies", async function() {
+                writeFile("package.json", JSON.stringify({
+                    name: "test-project",
+                    version: "1.0.0",
+                    dependencies: {},
+                    "node-red": { settings: { flowFile: "flows.json", credentialsFile: "flows_cred.json" } }
+                }));
+                writeFile("README.md","original");
+                Projects.init(Object.assign({}, mockSettings, {
+                    editorTheme: { projects: { workflow: { mode: "manual" } } },
+                    getUserSettings: function() { return {} }
+                }), mockRuntime);
+                project = await Projects.load(projectDir);
+
+                var packagePath = path.join(projectDir,"package.json");
+                var currentPackage = JSON.parse(fs.readFileSync(packagePath,"utf8"));
+                currentPackage.customUncommittedField = "keep-me";
+                fs.writeFileSync(packagePath, JSON.stringify(currentPackage,null,4));
+
+                await project.update(null,{ dependencies: { "example-package": "1.2.3" } });
+                var updatedPackage = JSON.parse(readFile("package.json"));
+                updatedPackage.dependencies["example-package"].should.equal("1.2.3");
+                updatedPackage.customUncommittedField.should.equal("keep-me");
+                updatedPackage["node-red"].settings.flowFile.should.equal("flows.json");
             });
         });
     });
