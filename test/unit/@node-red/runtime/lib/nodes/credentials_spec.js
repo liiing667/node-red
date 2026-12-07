@@ -91,6 +91,55 @@ describe('red/runtime/nodes/credentials', function() {
         });
     })
 
+    describe("#snapshot/restore",function() {
+        it("restores credentials and dirty flag to the snapshot state",function() {
+            credentials.init({
+                log: log,
+                settings: encryptionDisabledSettings
+            });
+            return credentials.load({"a":{"b":1,"c":2}}).then(function() {
+                credentials.dirty().should.be.false();
+                var snap = credentials.snapshot();
+                return credentials.add("b",{"foo":"bar"}).then(function() {
+                    credentials.delete("a");
+                    credentials.dirty().should.be.true();
+                    credentials.restore(snap);
+                    credentials.dirty().should.be.false();
+                    credentials.get("a").should.eql({"b":1,"c":2});
+                    should.not.exist(credentials.get("b"));
+                });
+            });
+        });
+        it("restores nested credential values mutated after the snapshot",function() {
+            credentials.init({
+                log: log,
+                settings: encryptionDisabledSettings,
+                nodes: { getType: () => function(){} }
+            });
+            credentials.register("testNode",{"b":"text"})
+            return credentials.load({"a":{"b":"original"}}).then(function() {
+                var snap = credentials.snapshot();
+                // extract mutates the stored credential object in place
+                return credentials.clean([{id:"a",type:"testNode",credentials:{"b":"updated"}}]).then(function() {
+                    credentials.get("a").should.have.property('b',"updated");
+                    credentials.restore(snap);
+                    credentials.get("a").should.have.property('b',"original");
+                    credentials.dirty().should.be.false();
+                });
+            });
+        });
+        it("ignores an empty snapshot",function() {
+            credentials.init({
+                log: log,
+                settings: encryptionDisabledSettings
+            });
+            return credentials.load({"a":{"b":1}}).then(function() {
+                credentials.restore(null);
+                credentials.get("a").should.eql({"b":1});
+            });
+        });
+    });
+
     describe("#clean",function() {
         it("removes credentials of unknown nodes",function() {
             credentials.init({
