@@ -129,6 +129,32 @@ describe('memory',function() {
                     should.exist(err);
                 }
             })
+            it('should not modify earlier keys when a later key in a batch set is invalid', function() {
+                context.set("nodeX","one","test1");
+                context.set("nodeX","two","test2");
+
+                try{
+                    context.set("nodeX",["one","three",".bad"],["changed","test3","boom"]);
+                    should.fail("Error was not thrown");
+                }catch(err){
+                    should.exist(err);
+                }
+                // No partial write - earlier keys must be untouched
+                context.get("nodeX","one").should.equal("test1");
+                should.not.exist(context.get("nodeX","three"));
+            })
+            it('should not modify earlier keys when a later key in a batch delete is invalid', function() {
+                context.set("nodeX","one","test1");
+                context.set("nodeX","two","test2");
+
+                try{
+                    context.set("nodeX",["one",".bad"],[undefined,"boom"]);
+                    should.fail("Error was not thrown");
+                }catch(err){
+                    should.exist(err);
+                }
+                context.get("nodeX","one").should.equal("test1");
+            })
 
 
         });
@@ -186,6 +212,18 @@ describe('memory',function() {
 
                 context.get("nodeX",["one",".foo","three"], function(err) {
                     should.exist(err);
+                    done();
+                });
+            })
+            it('should not modify earlier keys when a later key in a batch set is invalid', function(done) {
+                context.set("nodeX","one","test1");
+                context.set("nodeX","two","test2");
+
+                context.set("nodeX",["one","three",".bad"],["changed","test3","boom"], function(err) {
+                    should.exist(err);
+                    // No partial write - earlier keys must be untouched
+                    context.get("nodeX","one").should.equal("test1");
+                    should.not.exist(context.get("nodeX","three"));
                     done();
                 });
             })

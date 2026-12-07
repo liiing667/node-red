@@ -1262,4 +1262,207 @@ describe('context', function() {
         });
     });
 
+    describe('checkpoints',function() {
+        var userDir = path.resolve(path.join(__dirname,"..","resources","context-checkpoint-test"));
+        var contextStorage = {
+            memory: { module: "memory" },
+            file: { module: "localfilesystem", config: { dir: path.join(userDir,"context-files"), flushInterval: 0 } },
+            default: "memory"
+        };
+
+        beforeEach(function() {
+            Context.init({ userDir: userDir, contextStorage: contextStorage });
+            return Context.load();
+        });
+
+        afterEach(function() {
+            return Context.clean({allNodes:{}}).then(function(){
+                return Context.close();
+            }).then(function(){
+                return fs.remove(userDir);
+            });
+        });
+
+        function setValue(scope,key,value,store) {
+            return new Promise(function(resolve,reject) {
+                Context.get(scope).set(key,value,store,function(err) {
+                    if (err) { return reject(err); }
+                    resolve();
+                });
+            });
+        }
+        function getValue(scope,key,store) {
+            return new Promise(function(resolve,reject) {
+                Context.get(scope).get(key,store,function(err,v) {
+                    if (err) { return reject(err); }
+                    resolve(v);
+                });
+            });
+        }
+
+        it('requires an explicit list of scopes', function() {
+            return Context.createCheckpoint().then(function() {
+                throw new Error("should not succeed");
+            }).catch(function(err) {
+                err.code.should.equal("invalid_checkpoint");
+            });
+        });
+
+        it('creates, diffs and restores a checkpoint across stores', async function() {
+            await setValue("global","keep","original","memory");
+            await setValue("global","gone","to-be-deleted","memory");
+            await setValue("global","keepFile","originalFile","file");
+
+            var cp = await Context.createCheckpoint(["global"]);
+            cp.status.should.equal("ready");
+            cp.scopes.global.should.have.keys("memory","file");
+
+            // Change the live context after the checkpoint
+            await setValue("global","keep","changed","memory");
+            await setValue("global","gone",undefined,"memory");
+            await setValue("global","extra","new","memory");
+            await setValue("global","keepFile","changedFile","file");
+
+            var diff = await Context.diffCheckpoint(cp.id);
+            diff.scopes.global.memory.changed.should.deepEqual([{key:"keep",current:"changed",checkpoint:"original"}]);
+            diff.scopes.global.memory.removed.should.deepEqual(["gone"]);
+            diff.scopes.global.memory.added.should.deepEqual(["extra"]);
+            diff.scopes.global.file.changed.should.deepEqual([{key:"keepFile",current:"changedFile",checkpoint:"originalFile"}]);
+
+            // Restore requires confirmation
+            var confirmed = false;
+            try {
+                await Context.restoreCheckpoint(cp.id);
+            } catch(err) {
+                confirmed = true;
+                err.code.should.equal("confirmation_required");
+            }
+            confirmed.should.be.true();
+
+            var result = await Context.restoreCheckpoint(cp.id,{confirm:true});
+            result.status.should.equal("restored");
+
+            // Memory store, file store and the runtime context object all
+            // see the same restored state
+            (await getValue("global","keep","memory")).should.equal("original");
+            (await getValue("global","gone","memory")).should.equal("to-be-deleted");
+            should.not.exist(await getValue("global","extra","memory"));
+            (await getValue("global","keepFile","file")).should.equal("originalFile");
+        });
+
+        it('rejects a restore containing invalid keys without partial writes and keeps it revisable', async function() {
+            await setValue("global","keep","original","memory");
+            var cp = await Context.createCheckpoint(["global"]);
+            await setValue("global","keep","changed","memory");
+
+            // Corrupt the checkpoint with an invalid key
+            var record = await Context.getCheckpoint(cp.id);
+            record.scopes.global.memory[".bad"] = "boom";
+            record.scopes.global.memory["also-good"] = "should-not-be-applied";
+            await Context.updateCheckpoint(cp.id, record.scopes);
+
+            var failed = false;
+            try {
+                await Context.restoreCheckpoint(cp.id,{confirm:true});
+            } catch(err) {
+                failed = true;
+                err.code.should.equal("invalid_keys");
+                err.details.invalidKeys.should.have.length(1);
+                err.details.invalidKeys[0].key.should.equal(".bad");
+            }
+            failed.should.be.true();
+
+            // Nothing was applied - not even the valid keys of the checkpoint
+            (await getValue("global","keep","memory")).should.equal("changed");
+            should.not.exist(await getValue("global","also-good","memory"));
+
+            // The checkpoint is kept in a failed state with a failure record
+            var after = await Context.getCheckpoint(cp.id);
+            after.status.should.equal("failed");
+            after.history[after.history.length-1].action.should.equal("restore");
+            after.history[after.history.length-1].result.should.equal("failed");
+
+            // Revise (drop the invalid key) and confirm again
+            delete record.scopes.global.memory[".bad"];
+            await Context.updateCheckpoint(cp.id, record.scopes);
+            var result = await Context.restoreCheckpoint(cp.id,{confirm:true});
+            result.status.should.equal("restored");
+            (await getValue("global","keep","memory")).should.equal("original");
+            (await getValue("global","also-good","memory")).should.equal("should-not-be-applied");
+        });
+
+        it('rolls back applied stores when a later store fails mid-restore', async function() {
+            await setValue("global","keep","original","memory");
+            await setValue("global","keepFile","originalFile","file");
+            var cp = await Context.createCheckpoint(["global"]);
+            await setValue("global","keep","changed","memory");
+            await setValue("global","keepFile","changedFile","file");
+
+            // Corrupt the checkpoint with a key that is invalid only for the
+            // file store (passes shared validation but fails on write) - here
+            // simulated by an unknown scope for the file store via a bad scope
+            var record = await Context.getCheckpoint(cp.id);
+            record.scopes["bad\x00scope"] = { file: { "x": 1 } };
+            await Context.updateCheckpoint(cp.id, record.scopes);
+
+            var failed = false;
+            try {
+                await Context.restoreCheckpoint(cp.id,{confirm:true});
+            } catch(err) {
+                failed = true;
+                err.code.should.equal("restore_failed");
+            }
+            failed.should.be.true();
+
+            // The memory store was applied first, but must have been rolled back
+            (await getValue("global","keep","memory")).should.equal("changed");
+            (await getValue("global","keepFile","file")).should.equal("changedFile");
+
+            var after = await Context.getCheckpoint(cp.id);
+            after.status.should.equal("failed");
+            var lastEntry = after.history[after.history.length-1];
+            lastEntry.result.should.equal("failed");
+            lastEntry.rollback.should.equal("complete");
+        });
+
+        it('persists checkpoints and their history across a restart', async function() {
+            await setValue("global","keep","original","memory");
+            await setValue("global","keepFile","originalFile","file");
+            var cp = await Context.createCheckpoint(["global"]);
+            await setValue("global","keep","changed","memory");
+
+            var record = await Context.getCheckpoint(cp.id);
+            record.scopes.global.memory[".bad"] = "boom";
+            await Context.updateCheckpoint(cp.id, record.scopes);
+            try {
+                await Context.restoreCheckpoint(cp.id,{confirm:true});
+            } catch(err) {
+                err.code.should.equal("invalid_keys");
+            }
+
+            // Simulate a restart: close, re-init and reload with the same userDir
+            await Context.close();
+            Context.init({ userDir: userDir, contextStorage: contextStorage });
+            await Context.load();
+
+            // The checkpoint and its failure record survived the restart
+            var list = Context.listCheckpoints();
+            list.should.have.length(1);
+            list[0].id.should.equal(cp.id);
+            list[0].status.should.equal("failed");
+            var reloaded = await Context.getCheckpoint(cp.id);
+            reloaded.history.some(function(h) { return h.result === "failed" && h.error === "invalid_keys"; }).should.be.true();
+
+            // The file store value also survived the restart
+            (await getValue("global","keepFile","file")).should.equal("originalFile");
+
+            // And the failed checkpoint can still be revised and restored
+            delete reloaded.scopes.global.memory[".bad"];
+            await Context.updateCheckpoint(cp.id, reloaded.scopes);
+            var result = await Context.restoreCheckpoint(cp.id,{confirm:true});
+            result.status.should.equal("restored");
+            (await getValue("global","keep","memory")).should.equal("original");
+        });
+    });
+
 });

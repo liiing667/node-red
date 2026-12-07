@@ -37,6 +37,13 @@ describe("api/admin/context", function () {
 
         app.delete("/context/:scope(global)/*", context.delete);
         app.delete("/context/:scope(node|flow)/:id/*", context.delete);
+
+        app.get("/context/checkpoints", context.listCheckpoints);
+        app.post("/context/checkpoints", context.createCheckpoint);
+        app.get("/context/checkpoints/:checkpoint", context.getCheckpoint);
+        app.put("/context/checkpoints/:checkpoint", context.updateCheckpoint);
+        app.get("/context/checkpoints/:checkpoint/diff", context.diffCheckpoint);
+        app.post("/context/checkpoints/:checkpoint/restore", context.restoreCheckpoint);
     });
 
     describe("get", function () {
@@ -265,6 +272,154 @@ describe("api/admin/context", function () {
                     }
                     res.body.should.has.a.property('code', 'unexpected_error');
                     res.body.should.has.a.property('message', 'error');
+                    done();
+                });
+        });
+    });
+
+    describe("checkpoints", function () {
+        var listStub, getStub, createStub, updateStub, diffStub, restoreStub;
+
+        before(function () {
+            listStub = sinon.stub();
+            getStub = sinon.stub();
+            createStub = sinon.stub();
+            updateStub = sinon.stub();
+            diffStub = sinon.stub();
+            restoreStub = sinon.stub();
+            context.init({
+                context: {
+                    listCheckpoints: listStub,
+                    getCheckpoint: getStub,
+                    createCheckpoint: createStub,
+                    updateCheckpoint: updateStub,
+                    diffCheckpoint: diffStub,
+                    restoreCheckpoint: restoreStub
+                }
+            });
+        });
+
+        afterEach(function () {
+            listStub.reset();
+            getStub.reset();
+            createStub.reset();
+            updateStub.reset();
+            diffStub.reset();
+            restoreStub.reset();
+        });
+
+        it('lists checkpoints', function (done) {
+            listStub.returns(Promise.resolve([{id:'cp-1',status:'ready'}]));
+            request(app)
+                .get('/context/checkpoints')
+                .expect(200)
+                .end(function (err, res) {
+                    if (err) { return done(err); }
+                    res.body.should.have.length(1);
+                    res.body[0].should.have.property('id','cp-1');
+                    done();
+                });
+        });
+
+        it('creates a checkpoint with an explicit scope list', function (done) {
+            createStub.returns(Promise.resolve({id:'cp-1',status:'ready'}));
+            request(app)
+                .post('/context/checkpoints')
+                .send({scopes:['global']})
+                .expect(200)
+                .end(function (err, res) {
+                    if (err) { return done(err); }
+                    createStub.args[0][0].should.have.property('scopes',['global']);
+                    res.body.should.have.property('id','cp-1');
+                    done();
+                });
+        });
+
+        it('gets a checkpoint record including its history', function (done) {
+            getStub.returns(Promise.resolve({id:'cp-1',status:'failed',history:[{action:'restore',result:'failed'}]}));
+            request(app)
+                .get('/context/checkpoints/cp-1')
+                .expect(200)
+                .end(function (err, res) {
+                    if (err) { return done(err); }
+                    getStub.args[0][0].should.have.property('checkpoint','cp-1');
+                    res.body.should.have.property('status','failed');
+                    res.body.history.should.have.length(1);
+                    done();
+                });
+        });
+
+        it('revises a checkpoint', function (done) {
+            updateStub.returns(Promise.resolve({id:'cp-1',status:'ready'}));
+            request(app)
+                .put('/context/checkpoints/cp-1')
+                .send({scopes:{global:{memory:{a:1}}}})
+                .expect(200)
+                .end(function (err, res) {
+                    if (err) { return done(err); }
+                    updateStub.args[0][0].should.have.property('checkpoint','cp-1');
+                    updateStub.args[0][0].should.have.property('data',{global:{memory:{a:1}}});
+                    done();
+                });
+        });
+
+        it('diffs a checkpoint against the live context', function (done) {
+            diffStub.returns(Promise.resolve({id:'cp-1',scopes:{}}));
+            request(app)
+                .get('/context/checkpoints/cp-1/diff')
+                .expect(200)
+                .end(function (err, res) {
+                    if (err) { return done(err); }
+                    diffStub.args[0][0].should.have.property('checkpoint','cp-1');
+                    res.body.should.have.property('id','cp-1');
+                    done();
+                });
+        });
+
+        it('restores a checkpoint only with explicit confirmation', function (done) {
+            restoreStub.returns(Promise.resolve({id:'cp-1',status:'restored'}));
+            request(app)
+                .post('/context/checkpoints/cp-1/restore')
+                .send({confirm:true})
+                .expect(200)
+                .end(function (err, res) {
+                    if (err) { return done(err); }
+                    restoreStub.args[0][0].should.have.property('checkpoint','cp-1');
+                    restoreStub.args[0][0].should.have.property('confirm',true);
+                    res.body.should.have.property('status','restored');
+                    done();
+                });
+        });
+
+        it('passes confirmation through as false when not given', function (done) {
+            var err = new Error('confirmation required');
+            err.code = 'confirmation_required';
+            err.status = 400;
+            restoreStub.returns(Promise.reject(err));
+            request(app)
+                .post('/context/checkpoints/cp-1/restore')
+                .send({})
+                .expect(400)
+                .end(function (err, res) {
+                    if (err) { return done(err); }
+                    restoreStub.args[0][0].should.have.property('confirm',false);
+                    res.body.should.have.property('code','confirmation_required');
+                    done();
+                });
+        });
+
+        it('reports restore failures with invalid keys', function (done) {
+            var err = new Error('invalid keys');
+            err.code = 'invalid_keys';
+            err.status = 400;
+            restoreStub.returns(Promise.reject(err));
+            request(app)
+                .post('/context/checkpoints/cp-1/restore')
+                .send({confirm:true})
+                .expect(400)
+                .end(function (err, res) {
+                    if (err) { return done(err); }
+                    res.body.should.have.property('code','invalid_keys');
                     done();
                 });
         });

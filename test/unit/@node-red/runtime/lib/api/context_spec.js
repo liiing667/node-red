@@ -63,6 +63,7 @@ var mockContext = function(contents) {
 
 describe("runtime-api/context", function() {
     var globalContext, flowContext, nodeContext, contexts;
+    var checkpointStubs;
 
     beforeEach(function() {
         globalContext = { default: { abc: 111 }, file: { abc: 222 } };
@@ -71,6 +72,14 @@ describe("runtime-api/context", function() {
         contexts = {
             global: mockContext(globalContext),
             flow1: mockContext(flowContext)
+        };
+        checkpointStubs = {
+            listContextCheckpoints: sinon.stub().returns([]),
+            getContextCheckpoint: sinon.stub(),
+            createContextCheckpoint: sinon.stub(),
+            updateContextCheckpoint: sinon.stub(),
+            diffContextCheckpoint: sinon.stub(),
+            restoreContextCheckpoint: sinon.stub()
         };
         context.init({
             nodes: {
@@ -88,7 +97,13 @@ describe("runtime-api/context", function() {
                     } else {
                         return null;
                     }
-                }
+                },
+                listContextCheckpoints: checkpointStubs.listContextCheckpoints,
+                getContextCheckpoint: checkpointStubs.getContextCheckpoint,
+                createContextCheckpoint: checkpointStubs.createContextCheckpoint,
+                updateContextCheckpoint: checkpointStubs.updateContextCheckpoint,
+                diffContextCheckpoint: checkpointStubs.diffContextCheckpoint,
+                restoreContextCheckpoint: checkpointStubs.restoreContextCheckpoint
             },
             settings: {
                 functionGlobalContext: {
@@ -321,6 +336,25 @@ describe("runtime-api/context", function() {
             });
         });
 
+        it('rejects and does not report success when the store fails to delete', function () {
+            contexts['failing'] = {
+                get: function(key,store,callback) { callback(null,undefined); },
+                set: function(key,value,store,callback) { callback(new Error("store write failed")); },
+                keys: function(store,callback) { callback(null,[]); }
+            };
+            return context.delete({
+                scope: 'flow',
+                id: 'failing',
+                store: 'file',
+                key: 'abc'
+            }).then(function() {
+                should.fail("delete should not report success");
+            }).catch(function(err) {
+                err.code.should.equal("unexpected_error");
+                err.status.should.equal(400);
+            });
+        });
+
         it('does nothing when specified context doesn\'t exist', function() {
             return context.delete({
                 scope: 'node',
@@ -347,6 +381,89 @@ describe("runtime-api/context", function() {
                 err.should.have.property('code', 'not_found');
                 err.should.have.property('status', 404);
                 done();
+            });
+        });
+    });
+
+    describe("checkpoints", function () {
+        it('lists checkpoints', function () {
+            checkpointStubs.listContextCheckpoints.returns([{id:'cp-1',status:'ready'}]);
+            return context.listCheckpoints({}).then(function(result) {
+                result.should.have.length(1);
+                result[0].should.have.property('id','cp-1');
+            });
+        });
+
+        it('creates a checkpoint with the given scopes', function () {
+            checkpointStubs.createContextCheckpoint.resolves({id:'cp-1',status:'ready'});
+            return context.createCheckpoint({scopes:['global']}).then(function(result) {
+                checkpointStubs.createContextCheckpoint.calledWith(['global']).should.be.true();
+                result.should.have.property('id','cp-1');
+            });
+        });
+
+        it('maps an unknown checkpoint to a 404', function () {
+            var err = new Error('unknown');
+            err.code = 'not_found';
+            checkpointStubs.getContextCheckpoint.rejects(err);
+            return context.getCheckpoint({checkpoint:'cp-unknown'}).then(function() {
+                should.fail("should not resolve");
+            }).catch(function(err) {
+                err.should.have.property('code','not_found');
+                err.should.have.property('status',404);
+            });
+        });
+
+        it('revises a checkpoint', function () {
+            checkpointStubs.updateContextCheckpoint.resolves({id:'cp-1',status:'ready'});
+            var data = {global:{memory:{a:1}}};
+            return context.updateCheckpoint({checkpoint:'cp-1',data:data}).then(function(result) {
+                checkpointStubs.updateContextCheckpoint.calledWith('cp-1',data).should.be.true();
+                result.should.have.property('status','ready');
+            });
+        });
+
+        it('diffs a checkpoint', function () {
+            checkpointStubs.diffContextCheckpoint.resolves({id:'cp-1',scopes:{}});
+            return context.diffCheckpoint({checkpoint:'cp-1'}).then(function(result) {
+                checkpointStubs.diffContextCheckpoint.calledWith('cp-1').should.be.true();
+                result.should.have.property('id','cp-1');
+            });
+        });
+
+        it('restores a checkpoint only when confirmed', function () {
+            checkpointStubs.restoreContextCheckpoint.resolves({id:'cp-1',status:'restored'});
+            return context.restoreCheckpoint({checkpoint:'cp-1',confirm:true}).then(function(result) {
+                checkpointStubs.restoreContextCheckpoint.calledWith('cp-1',{confirm:true}).should.be.true();
+                result.should.have.property('status','restored');
+            });
+        });
+
+        it('passes a missing confirmation through as false', function () {
+            var err = new Error('confirmation required');
+            err.code = 'confirmation_required';
+            checkpointStubs.restoreContextCheckpoint.rejects(err);
+            return context.restoreCheckpoint({checkpoint:'cp-1'}).then(function() {
+                should.fail("should not resolve");
+            }).catch(function(err) {
+                checkpointStubs.restoreContextCheckpoint.calledWith('cp-1',{confirm:false}).should.be.true();
+                err.should.have.property('code','confirmation_required');
+                err.should.have.property('status',400);
+            });
+        });
+
+        it('surfaces invalid key details on restore failure', function () {
+            var err = new Error('invalid keys');
+            err.code = 'invalid_keys';
+            err.details = { invalidKeys: [{scope:'global',store:'memory',key:'.bad'}] };
+            checkpointStubs.restoreContextCheckpoint.rejects(err);
+            return context.restoreCheckpoint({checkpoint:'cp-1',confirm:true}).then(function() {
+                should.fail("should not resolve");
+            }).catch(function(err) {
+                err.should.have.property('code','invalid_keys');
+                err.should.have.property('status',400);
+                err.invalidKeys.should.have.length(1);
+                err.invalidKeys[0].should.have.property('key','.bad');
             });
         });
     });
