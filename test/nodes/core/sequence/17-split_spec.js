@@ -2062,4 +2062,152 @@ describe('JOIN node', function() {
 
     })
 
+    it('should not count duplicate parts as complete input in manual mode and should repair a missing part', function(done) {
+        var flow = [{id:"n1", type:"join", wires:[["n2"]], mode:"custom", build:"array", count:2},
+                    {id:"n2", type:"helper"}];
+        helper.load(joinNode, flow, function() {
+            var n1 = helper.getNode("n1");
+            var n2 = helper.getNode("n2");
+            var count = 0;
+            n2.on("input", function(msg) {
+                try {
+                    count++;
+                    msg.should.have.property("payload");
+                    msg.payload.should.eql(["a1","b1"]);
+                    setTimeout(function() {
+                        // exactly one output despite the duplicate
+                        count.should.equal(1);
+                        done();
+                    }, TimeoutForErrorCase);
+                }
+                catch(e) { done(e); }
+            });
+            // two topics joined into one group; the duplicate of part 0 must
+            // not stand in for the missing part 1
+            n1.receive({topic:"A", payload:"a1", parts:{id:"g1", index:0, count:2}});
+            n1.receive({topic:"A", payload:"a1", parts:{id:"g1", index:0, count:2}});
+            n1.receive({topic:"B", payload:"b1", parts:{id:"g1", index:1, count:2}});
+        });
+    });
+
+    it('should not emit a second copy when a confirmed group is replayed, until reset', function(done) {
+        var flow = [{id:"n1", type:"join", wires:[["n2"]], mode:"custom", build:"array", count:2},
+                    {id:"n2", type:"helper"}];
+        helper.load(joinNode, flow, function() {
+            var n1 = helper.getNode("n1");
+            var n2 = helper.getNode("n2");
+            var count = 0;
+            n2.on("input", function(msg) {
+                count++;
+                try {
+                    msg.payload.should.eql(["a1","b1"]);
+                    if (count === 1) {
+                        // replay the confirmed group - no second copy
+                        n1.receive({topic:"A", payload:"a1", parts:{id:"g2", index:0, count:2}});
+                        n1.receive({topic:"B", payload:"b1", parts:{id:"g2", index:1, count:2}});
+                        setTimeout(function() {
+                            try {
+                                count.should.equal(1);
+                                // reset forgets the confirmation - replay works again
+                                n1.receive({reset:true});
+                                n1.receive({topic:"A", payload:"a1", parts:{id:"g2", index:0, count:2}});
+                                n1.receive({topic:"B", payload:"b1", parts:{id:"g2", index:1, count:2}});
+                            } catch(e) { done(e); }
+                        }, TimeoutForErrorCase);
+                    } else if (count === 2) {
+                        setTimeout(function() {
+                            try {
+                                count.should.equal(2);
+                                done();
+                            } catch(e) { done(e); }
+                        }, TimeoutForErrorCase);
+                    }
+                }
+                catch(e) { done(e); }
+            });
+            n1.receive({topic:"A", payload:"a1", parts:{id:"g2", index:0, count:2}});
+            n1.receive({topic:"B", payload:"b1", parts:{id:"g2", index:1, count:2}});
+        });
+    });
+
+    it('should drop the stale result when reset while a reduce expression is waiting', function(done) {
+        var flow = [{id:"n1", z:"f0", type:"join", mode:"reduce",
+                     reduceRight:false,
+                     reduceExp:"$A+payload+$flowContext(\"offset\")",
+                     reduceInit:"0",
+                     reduceInitType:"num",
+                     reduceFixup:undefined,
+                     wires:[["n2"]]},
+                    {id:"n2", type:"helper", z:"f0"},
+                    {id:"f0", type:"tab"}];
+        helper.load(joinNode, flow, function() {
+            var n1 = helper.getNode("n1");
+            var n2 = helper.getNode("n2");
+            n1.context().flow.set("offset", 100);
+            var count = 0;
+            n2.on("input", function(msg) {
+                count++;
+                try {
+                    // the only output must be the fresh result of the replay
+                    msg.should.have.property("payload", 203);
+                    setTimeout(function() {
+                        try {
+                            count.should.equal(1);
+                            done();
+                        } catch(e) { done(e); }
+                    }, TimeoutForErrorCase);
+                }
+                catch(e) { done(e); }
+            });
+            n1.receive({payload:1, parts:{index:0, count:2, id:"r1"}});
+            n1.receive({payload:2, parts:{index:1, count:2, id:"r1"}});
+            // reset while the asynchronous evaluation is still waiting -
+            // the stale result must not be sent
+            n1.receive({reset:true});
+            setTimeout(function() {
+                try {
+                    count.should.equal(0);
+                    // replay the same data after the reset
+                    n1.receive({payload:1, parts:{index:0, count:2, id:"r1"}});
+                    n1.receive({payload:2, parts:{index:1, count:2, id:"r1"}});
+                } catch(e) { done(e); }
+            }, TimeoutForErrorCase * 3);
+        });
+    });
+
+    it('should not reduce a replayed group again once its result is confirmed', function(done) {
+        var flow = [{id:"n1", type:"join", mode:"reduce",
+                     reduceRight:false,
+                     reduceExp:"$A+payload",
+                     reduceInit:"0",
+                     reduceInitType:"num",
+                     reduceFixup:undefined,
+                     wires:[["n2"]]},
+                    {id:"n2", type:"helper"}];
+        helper.load(joinNode, flow, function() {
+            var n1 = helper.getNode("n1");
+            var n2 = helper.getNode("n2");
+            var count = 0;
+            n2.on("input", function(msg) {
+                count++;
+                try {
+                    msg.should.have.property("payload", 3);
+                    // replay the same parts - the confirmed result must not
+                    // be produced a second time
+                    n1.receive({payload:1, parts:{index:0, count:2, id:"r2"}});
+                    n1.receive({payload:2, parts:{index:1, count:2, id:"r2"}});
+                    setTimeout(function() {
+                        try {
+                            count.should.equal(1);
+                            done();
+                        } catch(e) { done(e); }
+                    }, TimeoutForErrorCase * 3);
+                }
+                catch(e) { done(e); }
+            });
+            n1.receive({payload:1, parts:{index:0, count:2, id:"r2"}});
+            n1.receive({payload:2, parts:{index:1, count:2, id:"r2"}});
+        });
+    });
+
 });
